@@ -1,14 +1,19 @@
 # -*- coding: utf-8 -*-
-"""fetch_light.py — збирає графіки відключень для всіх 12 черг (1.1 … 6.2) з API Тернопільобленерго
-й зберігає їх в один файл light_snapshot.json. Запускається GitHub Actions за розкладом (див. light.yml);
-бот на PythonAnywhere читає цей файл з raw.githubusercontent.com (змінна LIGHT_SNAPSHOT_URL).
+"""fetch_light.py v3 — збирає графіки відключень усіх 12 черг (1.1 … 6.2) з API Тернопільобленерго
+і зберігає їх у light_snapshot.json (бот читає його через LIGHT_SNAPSHOT_URL).
 
-v2: порожня відповідь API більше НЕ вважається успіхом і НЕ затирає старі дані; у лог виводиться діагностика
-(статус, розмір, ключі відповіді); пробуються запасні варіанти запиту (без фільтра черги, ширше вікно дат).
-Якщо жодна черга не отримала даних — скрипт завершується з помилкою (прогін у GitHub буде червоним)."""
+Що змінилось у API: без адреси відповідь порожня, а з адресою приходить графік ЛИШЕ тієї черги, до якої належить
+адреса, і ключ у dataJson має вигляд «4.2#Пд» (черга + «#» + суфікс). Тому:
+  • ключі розбираються з відкиданням суфікса після «#»;
+  • для кожної черги потрібна «еталонна» адреса: скрипт сам шукає по одній адресі для кожної черги
+    (вулиці → будинки → building-groups) і зберігає їх у light_snapshot.json → 'addrs', тож наступні запуски швидкі;
+  • порожня відповідь не затирає старі дані; якщо жодної черги не отримано — код виходу 1.
+"""
 import base64
 import json
 import os
+import random
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -21,6 +26,7 @@ OUT = os.environ.get('LIGHT_OUT', 'light_snapshot.json')
 CITY = os.environ.get('LIGHT_CITY_ID', '1')
 STREET = os.environ.get('LIGHT_STREET_ID', '24')
 BUILDING = os.environ.get('LIGHT_BUILDING', '37-Б')
+DISCOVER_SEC = int(os.environ.get('LIGHT_DISCOVER_SEC', '120'))      # скільки секунд за запуск шукати адреси черг
 GROUPS = [f"{a}.{b}" for a in range(1, 7) for b in (1, 2)]
 KYIV = ZoneInfo('Europe/Kyiv')
 HEADERS = {
@@ -30,8 +36,11 @@ HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
                   'Chrome/158.0.0.0 Safari/537.36',
 }
+_KEY_RE = re.compile(r'^\s*(\d{1,2}\.\d{1,2})\s*(?:#.*)?$')
+_NAME_KEYS = ('name', 'title', 'fullName', 'label', 'streetName', 'buildingName', 'text', 'value')
 
 
+# ---------- розбір відповідей ----------
 def members(data):
     if isinstance(data, list):
         return data
@@ -42,8 +51,43 @@ def members(data):
     return []
 
 
+def _name(it):
+    if isinstance(it, str):
+        return it.strip()
+    if isinstance(it, (int, float)):
+        return str(it)
+    if isinstance(it, dict):
+        for k in _NAME_KEYS:
+            v = it.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        for k, v in it.items():
+            if isinstance(v, str) and v.strip() and not k.startswith('@') and not v.startswith('/'):
+                return v.strip()
+    return ''
+
+
+def _walk_strings(x):
+    if isinstance(x, str):
+        yield x
+    elif isinstance(x, dict):
+        for v in x.values():
+            yield from _walk_strings(v)
+    elif isinstance(x, list):
+        for v in x:
+            yield from _walk_strings(v)
+
+
+def groups_in(data):
+    seen = []
+    for s in _walk_strings(data):
+        m = _KEY_RE.match(s)
+        if m and m.group(1) not in seen:
+            seen.append(m.group(1))
+    return seen
+
+
 def kyiv_date(s):
-    """'2026-12-11' → як є; '2026-12-10T22:00:00Z' → 2026-12-11 (київська дата)."""
     s = str(s).strip()
     if len(s) > 10 and 'T' in s:
         try:
@@ -55,99 +99,154 @@ def kyiv_date(s):
     return s[:10]
 
 
-def call(params, with_addr, grp=None, label=''):
-    params = dict(params)
-    headers = dict(HEADERS)
-    if grp:
-        params['group[]'] = grp
-    if with_addr:
-        params['time'] = f"{CITY}{STREET}{BUILDING}"
-        headers['x-debug-key'] = base64.b64encode(f"{CITY}/{STREET}/{BUILDING}".encode('utf-8')).decode('ascii')
-    r = requests.get(f"{API}/a_gpv_g", params=params, headers=headers, timeout=25)
-    ms = []
-    try:
-        data = r.json()
-    except Exception:
-        data = None
-    ms = members(data)
-    top = list(data.keys())[:8] if isinstance(data, dict) else type(data).__name__
-    print(f"[{label}] HTTP {r.status_code}, {len(r.content)} байт, записів: {len(ms)}, верхній рівень: {top}", flush=True)
-    r.raise_for_status()
-    return ms
-
-
-def parse(ms, only_grp=None):
-    """Записи API → {група: [{'date','created','times'}]}."""
+def parse(ms):
+    """Записи a_gpv_g → {черга: [{'date','created','times'}]}; ключ «4.2#Пд» → «4.2»."""
     res = {}
     for m in ms:
         dj = m.get('dataJson') if isinstance(m, dict) else None
         if not isinstance(dj, dict):
             continue
-        for g in ([only_grp] if only_grp else GROUPS):
-            blk = dj.get(g)
+        for k, blk in dj.items():
+            km = _KEY_RE.match(str(k))
             times = blk.get('times') if isinstance(blk, dict) else None
-            if isinstance(times, dict):
-                res.setdefault(g, []).append({'date': kyiv_date(m.get('dateGraph')),
-                                              'created': m.get('dateCreate'), 'times': times})
+            if km and isinstance(times, dict):
+                res.setdefault(km.group(1), []).append(
+                    {'date': kyiv_date(m.get('dateGraph')), 'created': m.get('dateCreate'), 'times': times})
     for g in res:
-        res[g].sort(key=lambda x: x['date'])
+        by_date = {}
+        for d in res[g]:                                   # на одну дату — запис із найновішим «created»
+            if d['date'] not in by_date or str(d['created']) > str(by_date[d['date']]['created']):
+                by_date[d['date']] = d
+        res[g] = sorted(by_date.values(), key=lambda x: x['date'])
     return res
 
 
-def describe(ms):
-    if not ms:
+# ---------- HTTP ----------
+def api_get(path, params, addr=None, label=''):
+    headers = dict(HEADERS)
+    params = dict(params)
+    if addr:
+        c, s, b = addr
+        params['time'] = f"{c}{s}{b}"
+        headers['x-debug-key'] = base64.b64encode(f"{c}/{s}/{b}".encode('utf-8')).decode('ascii')
+    r = requests.get(f"{API}/{path}", params=params, headers=headers, timeout=25)
+    r.raise_for_status()
+    data = r.json()
+    if label:
+        print(f"[{label}] HTTP {r.status_code}, {len(r.content)} байт, записів: {len(members(data))}", flush=True)
+    return data
+
+
+def fetch_addr(addr, win, label):
+    """Графіки за адресою → {черга: дні}."""
+    return parse(members(api_get('a_gpv_g', win, addr, label)))
+
+
+# ---------- пошук еталонних адрес для черг ----------
+def discover(known, cities_first):
+    """Додає в known адреси для черг, яких ще немає. Обмежено часом DISCOVER_SEC (прогрес зберігається між запусками)."""
+    t0 = time.time()
+    missing = lambda: [g for g in GROUPS if g not in known]
+    if not missing():
         return
-    m0 = ms[0]
-    print(f"   приклад запису: ключі={list(m0.keys())[:12]} dateGraph={m0.get('dateGraph')} "
-          f"dataJson-ключі={list((m0.get('dataJson') or {}).keys())[:14] if isinstance(m0.get('dataJson'), dict) else type(m0.get('dataJson')).__name__}",
-          flush=True)
+    print(f"Шукаю адреси для черг: {missing()}", flush=True)
+    city_ids = list(cities_first)
+    try:
+        for p in ('pw_cities', 'pw_settlements', 'pw_towns'):
+            try:
+                for it in members(api_get(p, {'pagination': 'false'})):
+                    if isinstance(it, dict) and it.get('id') is not None and str(it['id']) not in city_ids:
+                        city_ids.append(str(it['id']))
+                break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    calls = 0
+    for city in city_ids:
+        try:
+            streets = [(it.get('id'), _name(it)) for it in members(api_get('pw_streets', {'pagination': 'false', 'city.id': city}))
+                       if isinstance(it, dict) and it.get('id') is not None]
+        except Exception as e:
+            print(f"   місто {city}: вулиці не отримано ({e})", flush=True)
+            continue
+        random.shuffle(streets)
+        for sid, sname in streets:
+            if time.time() - t0 > DISCOVER_SEC or not missing():
+                break
+            try:
+                names = []
+                for it in members(api_get('pw-accounts/building-names', {'cityId': city, 'streetId': sid})):
+                    n = _name(it)
+                    if n and 'немає в списку' not in n.lower() and n not in names:
+                        names.append(n)
+            except Exception:
+                continue
+            if not names:
+                continue
+            for b in {names[0], names[len(names) // 2], names[-1]}:
+                if time.time() - t0 > DISCOVER_SEC:
+                    break
+                try:
+                    gs = groups_in(api_get('pw-accounts/building-groups',
+                                           {'cityId': city, 'streetId': sid, 'buildingNames': b}))
+                    calls += 1
+                except Exception:
+                    continue
+                for g in gs:
+                    if g in GROUPS and g not in known:
+                        known[g] = [str(city), str(sid), b]
+                        print(f"   + черга {g}: місто {city}, «{sname}», буд. {b}", flush=True)
+                time.sleep(0.15)
+        if time.time() - t0 > DISCOVER_SEC or not missing():
+            break
+    print(f"Пошук завершено ({calls} запитів, {int(time.time() - t0)} с). Ще без адреси: {missing()}", flush=True)
 
 
 def main():
     today = datetime.now(KYIV).date()
-    win_std = {'after': f"{(today - timedelta(days=1)).isoformat()}T12:00:00+00:00",
-               'before': f"{(today + timedelta(days=2)).isoformat()}T00:00:00+00:00"}
-    win_wide = {'after': f"{(today - timedelta(days=3)).isoformat()}T00:00:00+00:00",
-                'before': f"{(today + timedelta(days=4)).isoformat()}T00:00:00+00:00"}
+    win = {'after': f"{(today - timedelta(days=2)).isoformat()}T00:00:00+00:00",
+           'before': f"{(today + timedelta(days=3)).isoformat()}T00:00:00+00:00"}
     try:
-        old = json.load(open(OUT, encoding='utf-8')).get('groups', {})
+        prev = json.load(open(OUT, encoding='utf-8'))
     except Exception:
-        old = {}
+        prev = {}
+    old = prev.get('groups', {}) or {}
+    known = {g: a for g, a in (prev.get('addrs', {}) or {}).items() if g in GROUPS and isinstance(a, list) and len(a) == 3}
 
-    got = {}                                              # група → дні
-    # 1) один запит без фільтра черги (всі групи в dataJson); потім запасні варіанти
-    attempts = [('усі черги, вікно', win_std, False), ('усі черги, вікно, з адресою', win_std, True),
-                ('усі черги, широке вікно', win_wide, False), ('усі черги, широке вікно, з адресою', win_wide, True)]
-    for label, win, addr in attempts:
-        try:
-            ms = call(win, addr, None, label)
-            describe(ms)
-            got = parse(ms)
-        except Exception as e:
-            print(f"[{label}] ПОМИЛКА {e}", flush=True)
+    got = {}
+    # 1) еталонна адреса (з неї дізнаємось її чергу)
+    default = [CITY, STREET, BUILDING]
+    try:
+        part = fetch_addr(default, win, 'еталонна адреса')
+        for g, days in part.items():
+            got.setdefault(g, days)
+            if g in GROUPS and g not in known:
+                known[g] = default
+        print(f"   еталонна адреса дала черги: {sorted(part)}", flush=True)
+    except Exception as e:
+        print(f"[еталонна адреса] ПОМИЛКА {e}", flush=True)
+
+    # 2) адреси для решти черг
+    try:
+        discover(known, [CITY])
+    except Exception as e:
+        print(f"Пошук адрес перервано: {e}", flush=True)
+
+    # 3) по одному запиту на унікальну адресу
+    seen_addr = {tuple(default)}
+    for g in GROUPS:
+        a = known.get(g)
+        if not a or tuple(a) in seen_addr:
             continue
-        if any(got.values()):
-            print(f"   ✓ дані є для черг: {sorted(got)}", flush=True)
-            break
-
-    # 2) якщо не вийшло — по одній черзі (як раніше), але порожнє не рахуємо успіхом
-    if not any(got.values()):
-        print("Запит без фільтра черги даних не дав — пробую по одній черзі.", flush=True)
-        for g in GROUPS:
-            for win in (win_std, win_wide):
-                for addr in (False, True):
-                    try:
-                        ms = call(win, addr, g, f"{g} {'addr' if addr else 'plain'}")
-                        part = parse(ms, g)
-                    except Exception as e:
-                        print(f"   {g}: ПОМИЛКА {e}", flush=True)
-                        continue
-                    if part.get(g):
-                        got[g] = part[g]
-                        break
-                if got.get(g):
-                    break
-            time.sleep(0.3)
+        seen_addr.add(tuple(a))
+        try:
+            part = fetch_addr(a, win, f"черга {g}")
+            for gg, days in part.items():
+                got.setdefault(gg, days)
+        except Exception as e:
+            print(f"[черга {g}] ПОМИЛКА {e}", flush=True)
+        time.sleep(0.3)
 
     groups, ok = {}, 0
     for g in GROUPS:
@@ -156,12 +255,12 @@ def main():
             ok += 1
         else:
             groups[g] = old.get(g, [])
-            print(f"{g}: даних немає — лишаю попередні ({len(groups[g])} дн.)", flush=True)
+            print(f"{g}: нових даних немає — лишаю попередні ({len(groups[g])} дн.)", flush=True)
     print(f"Черг з новими даними: {ok}/{len(GROUPS)}", flush=True)
     if ok == 0:
-        print("API не віддало жодного графіка (порожні відповіді) — файл не змінено.", file=sys.stderr)
+        print("API не віддало жодного графіка — файл не змінено.", file=sys.stderr)
         sys.exit(1)
-    snap = {'generated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'groups': groups}
+    snap = {'generated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'groups': groups, 'addrs': known}
     with open(OUT, 'w', encoding='utf-8') as f:
         json.dump(snap, f, ensure_ascii=False, separators=(',', ':'))
     print(f"Готово: {ok}/{len(GROUPS)} черг, {snap['generated']}")
