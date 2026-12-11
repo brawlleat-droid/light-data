@@ -170,10 +170,26 @@ def discover(known, cities_first):
         n_streets += len(streets)
         print(f"   місто {city}: вулиць {len(streets)}", flush=True)
         random.shuffle(streets)
+        # --- діагностика: сира відповідь building-names/building-groups і варіанти параметрів ---
+        variants = [lambda c, s_: {'cityId': c, 'streetId': s_},
+                    lambda c, s_: {'cityId': c, 'streetId': s_, 'pagination': 'false'},
+                    lambda c, s_: {'city.id': c, 'street.id': s_, 'pagination': 'false'},
+                    lambda c, s_: {'cityId': c, 'streetId': s_, 'page': 1, 'itemsPerPage': 500}]
+        use_var = 0
+        for k, (sid, sname) in enumerate(streets[:3]):
+            for vi, vf in enumerate(variants):
+                d = safe('pw-accounts/building-names', vf(city, sid), f"діагн. variant {vi}")
+                raw = json.dumps(d, ensure_ascii=False)[:350] if d is not None else 'None'
+                print(f"   building-names «{sname}» (id {sid}) variant {vi}: {raw}", flush=True)
+                if d is not None and members(d) and use_var == 0 and k == 0:
+                    use_var = vi
+        d = safe('pw-accounts/building-groups', {'cityId': CITY, 'streetId': STREET, 'buildingNames': BUILDING},
+                 'діагн. building-groups еталон')
+        print(f"   building-groups еталонної адреси: {json.dumps(d, ensure_ascii=False)[:400] if d is not None else 'None'}", flush=True)
         for sid, sname in streets:
             if time.time() - t0 > DISCOVER_SEC or not missing():
                 break
-            data = safe('pw-accounts/building-names', {'cityId': city, 'streetId': sid}, f"будинки «{sname}»")
+            data = safe('pw-accounts/building-names', variants[use_var](city, sid), f"будинки «{sname}»")
             names = []
             for it in members(data) if data is not None else []:
                 n = _name(it)
