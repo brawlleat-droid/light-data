@@ -122,14 +122,14 @@ def parse(ms):
 
 
 # ---------- HTTP ----------
-def api_get(path, params, addr=None, label=''):
+def api_get(path, params, addr=None, label='', timeout=25):
     headers = dict(HEADERS)
     params = dict(params)
     if addr:
         c, s, b = addr
         params['time'] = f"{c}{s}{b}"
         headers['x-debug-key'] = base64.b64encode(f"{c}/{s}/{b}".encode('utf-8')).decode('ascii')
-    r = requests.get(f"{API}/{path}", params=params, headers=headers, timeout=25)
+    r = requests.get(f"{API}/{path}", params=params, headers=headers, timeout=timeout)
     r.raise_for_status()
     data = r.json()
     if label:
@@ -150,49 +150,49 @@ def discover(known, cities_first):
     if not missing():
         return
     print(f"Шукаю адреси для черг: {missing()}", flush=True)
-    city_ids = list(cities_first)
-    try:
-        for p in ('pw_cities', 'pw_settlements', 'pw_towns'):
-            try:
-                for it in members(api_get(p, {'pagination': 'false'})):
-                    if isinstance(it, dict) and it.get('id') is not None and str(it['id']) not in city_ids:
-                        city_ids.append(str(it['id']))
-                break
-            except Exception:
-                continue
-    except Exception:
-        pass
-    calls = 0
-    for city in city_ids:
+    errs = [0]
+
+    def safe(path, params, what):
         try:
-            streets = [(it.get('id'), _name(it)) for it in members(api_get('pw_streets', {'pagination': 'false', 'city.id': city}))
-                       if isinstance(it, dict) and it.get('id') is not None]
+            return api_get(path, params, timeout=10)
         except Exception as e:
-            print(f"   місто {city}: вулиці не отримано ({e})", flush=True)
-            continue
+            errs[0] += 1
+            if errs[0] <= 8:
+                print(f"   ! {what}: {type(e).__name__}: {str(e)[:160]}", flush=True)
+            return None
+
+    city_ids = [str(c) for c in cities_first]
+    calls = n_streets = n_names = 0
+    for city in city_ids:
+        data = safe('pw_streets', {'pagination': 'false', 'city.id': city}, f"вулиці міста {city}")
+        streets = [(it.get('id'), _name(it)) for it in members(data)
+                   if isinstance(it, dict) and it.get('id') is not None] if data is not None else []
+        n_streets += len(streets)
+        print(f"   місто {city}: вулиць {len(streets)}", flush=True)
         random.shuffle(streets)
         for sid, sname in streets:
             if time.time() - t0 > DISCOVER_SEC or not missing():
                 break
-            try:
-                names = []
-                for it in members(api_get('pw-accounts/building-names', {'cityId': city, 'streetId': sid})):
-                    n = _name(it)
-                    if n and 'немає в списку' not in n.lower() and n not in names:
-                        names.append(n)
-            except Exception:
-                continue
+            data = safe('pw-accounts/building-names', {'cityId': city, 'streetId': sid}, f"будинки «{sname}»")
+            names = []
+            for it in members(data) if data is not None else []:
+                n = _name(it)
+                if n and 'немає в списку' not in n.lower() and n not in names:
+                    names.append(n)
+            n_names += len(names)
             if not names:
                 continue
             for b in {names[0], names[len(names) // 2], names[-1]}:
                 if time.time() - t0 > DISCOVER_SEC:
                     break
-                try:
-                    gs = groups_in(api_get('pw-accounts/building-groups',
-                                           {'cityId': city, 'streetId': sid, 'buildingNames': b}))
-                    calls += 1
-                except Exception:
+                data = safe('pw-accounts/building-groups',
+                            {'cityId': city, 'streetId': sid, 'buildingNames': b}, f"черги «{sname}» {b}")
+                if data is None:
                     continue
+                calls += 1
+                gs = groups_in(data)
+                if calls <= 3:
+                    print(f"   приклад building-groups «{sname}» {b}: {json.dumps(data, ensure_ascii=False)[:300]} → {gs}", flush=True)
                 for g in gs:
                     if g in GROUPS and g not in known:
                         known[g] = [str(city), str(sid), b]
@@ -200,7 +200,8 @@ def discover(known, cities_first):
                 time.sleep(0.15)
         if time.time() - t0 > DISCOVER_SEC or not missing():
             break
-    print(f"Пошук завершено ({calls} запитів, {int(time.time() - t0)} с). Ще без адреси: {missing()}", flush=True)
+    print(f"Пошук завершено: вулиць {n_streets}, будинків {n_names}, запитів building-groups {calls}, помилок {errs[0]}, "
+          f"{int(time.time() - t0)} с. Ще без адреси: {missing()}", flush=True)
 
 
 def main():
