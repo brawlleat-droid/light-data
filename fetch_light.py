@@ -45,7 +45,7 @@ def members(data):
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        for k in ('hydra:member', 'member', 'data', 'items', 'results'):
+        for k in ('hydra:member', 'member', 'data', 'items', 'results', 'buildingNames'):
             if isinstance(data.get(k), list):
                 return data[k]
     return []
@@ -144,13 +144,16 @@ def fetch_addr(addr, win, label):
 
 # ---------- пошук еталонних адрес для черг ----------
 def discover(known, cities_first):
-    """Додає в known адреси для черг, яких ще немає. Обмежено часом DISCOVER_SEC (прогрес зберігається між запусками)."""
+    """Шукає по одній адресі для кожної черги. building-names віддає для кожного будинку його чергу (chergGpv),
+    тож обходимо населені пункти → вулиці → будинки й запамʼятовуємо перший будинок кожної черги.
+    Обмежено часом DISCOVER_SEC; знайдене зберігається між запусками."""
     t0 = time.time()
     missing = lambda: [g for g in GROUPS if g not in known]
     if not missing():
         return
     print(f"Шукаю адреси для черг: {missing()}", flush=True)
     errs = [0]
+    over = lambda: time.time() - t0 > DISCOVER_SEC
 
     def safe(path, params, what):
         try:
@@ -161,62 +164,46 @@ def discover(known, cities_first):
                 print(f"   ! {what}: {type(e).__name__}: {str(e)[:160]}", flush=True)
             return None
 
-    city_ids = [str(c) for c in cities_first]
-    calls = n_streets = n_names = 0
-    for city in city_ids:
-        data = safe('pw_streets', {'pagination': 'false', 'city.id': city}, f"вулиці міста {city}")
+    # населені пункти
+    cities = []
+    for p in ('pw_cities', 'pw_settlements', 'pw_towns'):
+        d = safe(p, {'pagination': 'false'}, f"список міст {p}")
+        ms = [it for it in members(d) if isinstance(it, dict) and it.get('id') is not None] if d is not None else []
+        print(f"   {p}: записів {len(ms)}" + (f", приклад: {json.dumps(ms[0], ensure_ascii=False)[:200]}" if ms else ''), flush=True)
+        if ms:
+            cities = [(str(it['id']), _name(it)) for it in ms]
+            break
+    ids = {c for c, _ in cities}
+    for c in cities_first:
+        if str(c) not in ids:
+            cities.append((str(c), f"місто {c}"))
+    random.shuffle(cities)
+
+    n_cities = n_streets = n_bld = 0
+    for city, cname in cities:
+        if over() or not missing():
+            break
+        data = safe('pw_streets', {'pagination': 'false', 'city.id': city}, f"вулиці {cname}")
         streets = [(it.get('id'), _name(it)) for it in members(data)
                    if isinstance(it, dict) and it.get('id') is not None] if data is not None else []
+        n_cities += 1
         n_streets += len(streets)
-        print(f"   місто {city}: вулиць {len(streets)}", flush=True)
         random.shuffle(streets)
-        # --- діагностика: сира відповідь building-names/building-groups і варіанти параметрів ---
-        variants = [lambda c, s_: {'cityId': c, 'streetId': s_},
-                    lambda c, s_: {'cityId': c, 'streetId': s_, 'pagination': 'false'},
-                    lambda c, s_: {'city.id': c, 'street.id': s_, 'pagination': 'false'},
-                    lambda c, s_: {'cityId': c, 'streetId': s_, 'page': 1, 'itemsPerPage': 500}]
-        use_var = 0
-        for k, (sid, sname) in enumerate(streets[:3]):
-            for vi, vf in enumerate(variants):
-                d = safe('pw-accounts/building-names', vf(city, sid), f"діагн. variant {vi}")
-                raw = json.dumps(d, ensure_ascii=False)[:350] if d is not None else 'None'
-                print(f"   building-names «{sname}» (id {sid}) variant {vi}: {raw}", flush=True)
-                if d is not None and members(d) and use_var == 0 and k == 0:
-                    use_var = vi
-        d = safe('pw-accounts/building-groups', {'cityId': CITY, 'streetId': STREET, 'buildingNames': BUILDING},
-                 'діагн. building-groups еталон')
-        print(f"   building-groups еталонної адреси: {json.dumps(d, ensure_ascii=False)[:400] if d is not None else 'None'}", flush=True)
-        for sid, sname in streets:
-            if time.time() - t0 > DISCOVER_SEC or not missing():
+        for sid, sname in streets[:3]:                     # кількох вулиць на пункт досить, решту дошукають інші запуски
+            if over() or not missing():
                 break
-            data = safe('pw-accounts/building-names', variants[use_var](city, sid), f"будинки «{sname}»")
-            names = []
+            data = safe('pw-accounts/building-names', {'cityId': city, 'streetId': sid}, f"будинки «{sname}»")
             for it in members(data) if data is not None else []:
-                n = _name(it)
-                if n and 'немає в списку' not in n.lower() and n not in names:
-                    names.append(n)
-            n_names += len(names)
-            if not names:
-                continue
-            for b in {names[0], names[len(names) // 2], names[-1]}:
-                if time.time() - t0 > DISCOVER_SEC:
-                    break
-                data = safe('pw-accounts/building-groups',
-                            {'cityId': city, 'streetId': sid, 'buildingNames': b}, f"черги «{sname}» {b}")
-                if data is None:
+                if not isinstance(it, dict):
                     continue
-                calls += 1
-                gs = groups_in(data)
-                if calls <= 3:
-                    print(f"   приклад building-groups «{sname}» {b}: {json.dumps(data, ensure_ascii=False)[:300]} → {gs}", flush=True)
-                for g in gs:
-                    if g in GROUPS and g not in known:
-                        known[g] = [str(city), str(sid), b]
-                        print(f"   + черга {g}: місто {city}, «{sname}», буд. {b}", flush=True)
-                time.sleep(0.15)
-        if time.time() - t0 > DISCOVER_SEC or not missing():
-            break
-    print(f"Пошук завершено: вулиць {n_streets}, будинків {n_names}, запитів building-groups {calls}, помилок {errs[0]}, "
+                n_bld += 1
+                km = _KEY_RE.match(str(it.get('chergGpv') or ''))
+                b = it.get('buildingName')
+                if km and b and km.group(1) in GROUPS and km.group(1) not in known:
+                    known[km.group(1)] = [city, str(sid), str(b)]
+                    print(f"   + черга {km.group(1)}: {cname}, «{sname}», буд. {b}", flush=True)
+            time.sleep(0.1)
+    print(f"Пошук завершено: пунктів {n_cities}, вулиць {n_streets}, будинків {n_bld}, помилок {errs[0]}, "
           f"{int(time.time() - t0)} с. Ще без адреси: {missing()}", flush=True)
 
 
